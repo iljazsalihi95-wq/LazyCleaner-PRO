@@ -439,16 +439,7 @@ class MainActivity : Activity() {
   showSelection(found.distinctBy{it.first},"KOSHI I MEDIAS • ${found.size}",autoAll=true,permanent=true)
   action(candidatesList,"🗂️","HAP KOSHIN SAMSUNG","Koshat privatë të Galerisë/My Files"){showTrashGuide()}
  }
- private fun showEmailCleanup(){
-  candidatesList.removeAllViews()
-  candidatesList.addView(label("EMAIL SPAM & REKLAMA",19f,Color.CYAN,true))
-  candidatesList.addView(label("LazyCleaner nuk ka qasje në email-et private. Kontrollo Spam, Promotions dhe dërguesit e panjohur në aplikacionin tënd. Mos fshi automatikisht email-e vetëm sepse mungon emri i dërguesit.",13f))
-  action(candidatesList,"✉️","HAP GMAIL","Kontrollo Spam dhe Promotions"){
-   val intent=packageManager.getLaunchIntentForPackage("com.google.android.gm")
-   if(intent!=null)startActivity(intent)
-   else Toast.makeText(this,"Hap aplikacionin e emailit",Toast.LENGTH_LONG).show()
-  }
- }
+ private fun showEmailCleanup(){startActivity(Intent(this,GmailCleanupActivity::class.java))}
  private fun showSecurityReview(){
   candidatesList.removeAllViews()
   candidatesList.addView(label("KONTROLL SIGURIE • ANDROID",19f,Color.CYAN,true))
