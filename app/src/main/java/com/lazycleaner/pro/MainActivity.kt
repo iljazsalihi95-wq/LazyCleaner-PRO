@@ -24,6 +24,11 @@ class MainActivity : Activity() {
  private var pendingUninstall:String?=null
  private val pendingTrash=mutableListOf<Uri>()
  private var pendingTrashBytes=0L
+ private val removalQueue=java.util.ArrayDeque<Uri>()
+ private var removalPermanent=false
+ private var removedCount=0
+ private var removalTotal=0
+ private var pendingMediaAction:(()->Unit)?=null
  private val selectedMedia=linkedSetOf<Uri>()
  private val mediaDates=mutableMapOf<Uri,Long>()
  private val verifiedDuplicates=linkedSetOf<Uri>()
@@ -235,16 +240,16 @@ class MainActivity : Activity() {
    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
    startActivityForResult(i,pickerCode)
   }
-  premiumTile(toolGrid,"🗑️","Zgjidh dhe fshi duplikatet","Shiko listën, selekto dhe konfirmo fshirjen"){ showCandidates() }
-  premiumTile(toolGrid,"🧺","KU ËSHTË KOSHI?","Hap udhëzimet për koshin e Samsung"){showTrashGuide()}
+  premiumTile(toolGrid,"🗑️","Zgjidh dhe fshi duplikatet","Shiko listën, selekto dhe konfirmo fshirjen"){ startPhoneScan() }
+  premiumTile(toolGrid,"🧺","KOSHI • PASTRO","Gjej dhe zbraz koshin"){withMediaPermissions { showMediaTrash() }}
   premiumTile(toolGrid,"📥","SHKARKIMET E VJETRA","Kontrollo Downloads dhe skedarët e mëdhenj"){showDownloadsGuide()}
   premiumTile(toolGrid,"🎬","VIDEO TË MËDHA","Kontrollo videot e mëdha dhe të vjetra"){showMediaReview(true)}
   premiumTile(toolGrid,"🎵","AUDIO TË VJETRA","Kontrollo regjistrimet dhe audiot e vjetra"){showMediaReview(false)}
   premiumTile(toolGrid,"🧽","PASTRIMI I CACHE","Pastro cache-in e LazyCleaner dhe hap cilësimet për aplikacionet e tjera"){showCacheCleanup()}
-  premiumTile(toolGrid,"🗑️","KOSHI I MEDIAS","Shiko dhe zbraz me konfirmim skedarët në koshin e Android"){showMediaTrash()}
+  premiumTile(toolGrid,"🗑️","KOSHI I MEDIAS","Shiko dhe zbraz me konfirmim skedarët në koshin e Android"){withMediaPermissions { showMediaTrash() }}
   premiumTile(toolGrid,"✉️","EMAIL SPAM & REKLAMA","Hap menaxhimin e spam-it në aplikacionin e emailit"){showEmailCleanup()}
   premiumTile(toolGrid,"🛡️","KONTROLL SIGURIE","Kontrollo cilësimet e sigurisë dhe Play Protect"){showSecurityReview()}
-  premiumTile(toolGrid,"📸","Screenshot-et","Shiko fotografitë e ekranit për përzgjedhje"){ showScreenshots() }
+  premiumTile(toolGrid,"📸","Screenshot-et","Shiko fotografitë e ekranit për përzgjedhje"){ withMediaPermissions(true) { showScreenshots() } }
   premiumTile(toolGrid,"🖼️","Kompreso fotografitë","Fotografi reale, pa screenshot-e; origjinalet ruhen"){ pickPhotosForCompression() }
   premiumTile(toolGrid,"🚀","Process Manager • RAM","Shiko RAM-in real dhe menaxho aplikacionet"){ showProcessManager() }
   premiumTile(toolGrid,"📦","Aplikacionet e instaluara","Zgjidh aplikacionin për çinstalim"){ showInstalledApps() }
@@ -282,7 +287,7 @@ class MainActivity : Activity() {
   container.addView(output)
   candidatesList=card()
   container.addView(candidatesList)
-  container.addView(label("🔒 Nuk fshihen skedarë automatikisht. Projektet HTML mbrohen.",12f,Color.rgb(147,177,202)))
+  container.addView(label("🔒 Përzgjedhje automatike • Fshirja vetëm me miratimin tënd.",12f,Color.rgb(147,177,202)))
   setContentView(root)
  }
  private fun protectedFile(name:String):Boolean {
@@ -291,48 +296,49 @@ class MainActivity : Activity() {
   val sensitive=listOf("backup","kopje_rezerve","passport","pasaport","ausweis","rechnung","invoice","quittung","vertrag","contract","bank","steuer","tax","mitglied","antare","hudbe","hadith","projekt","project")
   return extensions.any { n.endsWith(it) } || sensitive.any { n.contains(it) }
  }
- private fun showSelection(items:List<Pair<Uri,String>>,heading:String,autoRecommend:Boolean=false){
-  selectedMedia.clear();candidatesList.removeAllViews()
-  candidatesList.addView(label(heading,16f,Color.rgb(61,222,226),true))
-  if(items.isEmpty()){candidatesList.addView(label("Nuk u gjetën kandidatë.",13f));return}
-  candidatesList.addView(label("Kopjet identike të vjetra rekomandohen. Screenshot-et e tjera kontrolloji para fshirjes. Një kopje e çdo grupi ruhet.",12f,Color.rgb(166,193,219)))
-  val checks=mutableListOf<CheckBox>()
-  for((uri,name) in items.take(300)){
-   val duplicate=verifiedDuplicates.contains(uri)
-   val sensitive=protectedFile(name)
-   val check=CheckBox(this).apply {
-    isEnabled=true
-    text=(if(duplicate)"✓ KOPJE E TEPËRT: " else if(sensitive)"⚠ DOKUMENT – KONTROLLO: " else "Për kontroll: ")+name
-    textSize=13f;setTextColor(Color.WHITE)
-    buttonTintList=android.content.res.ColorStateList.valueOf(Color.CYAN)
-    isChecked=autoRecommend && duplicate
-    setOnCheckedChangeListener { _,checked->if(checked)selectedMedia.add(uri) else selectedMedia.remove(uri) }
-   }
-   if(check.isChecked) selectedMedia.add(uri)
-   val row=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=android.view.Gravity.CENTER_VERTICAL }
-   val thumb=ImageView(this).apply {
-    scaleType=ImageView.ScaleType.CENTER_CROP
-    setImageResource(android.R.drawable.ic_menu_gallery)
-    setOnClickListener {
-     val full=ImageView(this@MainActivity).apply { setImageURI(uri); adjustViewBounds=true; scaleType=ImageView.ScaleType.FIT_CENTER }
-     android.app.AlertDialog.Builder(this@MainActivity).setTitle(name).setView(full).setPositiveButton("Mbyll",null).show()
+ private fun showSelection(items:List<Pair<Uri,String>>,heading:String,autoRecommend:Boolean=false,autoAll:Boolean=false,permanent:Boolean=false){
+  if(removalTotal>0)return
+  selectedMedia.clear()
+  if(autoAll)selectedMedia.addAll(items.filterNot{protectedFile(it.second)}.map{it.first})
+  else if(autoRecommend)selectedMedia.addAll(items.filter{verifiedDuplicates.contains(it.first)&&!protectedFile(it.second)}.map{it.first})
+  var page=0
+  val pageSize=60
+  val pages=((items.size+pageSize-1)/pageSize).coerceAtLeast(1)
+  fun render(){
+   candidatesList.removeAllViews()
+   candidatesList.addView(label(heading,19f,Color.CYAN,true))
+   if(items.isEmpty()){candidatesList.addView(label("Nuk u gjetën kandidatë.",13f));return}
+   val status=label("",15f,Color.WHITE,true)
+   fun refresh(){status.text="${selectedMedia.size} / ${items.size} të zgjedhur • Faqja ${page+1}/$pages"}
+   refresh();candidatesList.addView(status)
+   candidatesList.addView(label(if(permanent)"Kujdes: fshirja nga koshi është e pakthyeshme." else "Skedarët kalojnë në kosh. Dokumentet e dalluara nuk përzgjidhen paraprakisht.",12f))
+   action(candidatesList,"☑","ZGJIDH TË GJITHA","Të gjithë skedarët, edhe në faqet e tjera"){selectedMedia.addAll(items.map{it.first});render()}
+   action(candidatesList,"↩","HIQ PËRZGJEDHJEN","Hiq të gjithë shënuesit"){selectedMedia.clear();render()}
+   action(candidatesList,"🗑️",if(permanent)"ZBRAZ KOSHIN" else "KALO NË KOSH TË ZGJEDHURAT","Përpuno të gjitha përzgjedhjet me miratimin e Android"){confirmDelete(permanent)}
+   if(page>0)action(candidatesList,"‹","FAQJA E MËPARSHME",""){page--;render()}
+   if(page+1<pages)action(candidatesList,"›","FAQJA TJETËR",""){page++;render()}
+   for((uri,name) in items.drop(page*pageSize).take(pageSize)){
+    val check=CheckBox(this).apply{
+     text=(if(protectedFile(name))"⚠ " else if(verifiedDuplicates.contains(uri))"✓ " else "")+name
+     textSize=13f;setTextColor(Color.WHITE)
+     buttonTintList=android.content.res.ColorStateList.valueOf(Color.CYAN)
+     isChecked=selectedMedia.contains(uri)
+     setOnCheckedChangeListener{_,checked->if(checked)selectedMedia.add(uri)else selectedMedia.remove(uri);refresh()}
     }
-   }
-   row.addView(thumb,LinearLayout.LayoutParams(dp(72),dp(72)).apply { rightMargin=dp(10) })
-   row.addView(check,LinearLayout.LayoutParams(0,-2,1f))
-   checks.add(check);candidatesList.addView(row)
-   if(checks.size<=60){
-    thumbnailExecutor.execute {
-     try{
-      val bitmap=contentResolver.loadThumbnail(uri,android.util.Size(144,144),null)
-      runOnUiThread { if(thumb.isAttachedToWindow)thumb.setImageBitmap(bitmap) else bitmap.recycle() }
+    val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=android.view.Gravity.CENTER_VERTICAL}
+    val thumb=ImageView(this).apply{scaleType=ImageView.ScaleType.CENTER_CROP;setImageResource(android.R.drawable.ic_menu_gallery)}
+    row.addView(thumb,LinearLayout.LayoutParams(dp(62),dp(62)))
+    row.addView(check,LinearLayout.LayoutParams(0,-2,1f));candidatesList.addView(row)
+    if(android.os.Build.VERSION.SDK_INT>=29)thumbnailExecutor.execute{
+     try{val bitmap=contentResolver.loadThumbnail(uri,android.util.Size(124,124),null)
+      runOnUiThread{if(thumb.isAttachedToWindow)thumb.setImageBitmap(bitmap)else bitmap.recycle()}
      }catch(_:Exception){}
     }
    }
+   if(page+1<pages)action(candidatesList,"›","FAQJA TJETËR",""){page++;render()}
   }
-  action(candidatesList,"☑","ZGJIDH TË GJITHA","Përzgjedh të gjithë kandidatët e shfaqur"){checks.forEach { it.isChecked=true }}
-  action(candidatesList,"↩","HIQ PËRZGJEDHJEN","Lë gjithçka pa shënuar"){checks.forEach { it.isChecked=false }}
-  action(candidatesList,"🗑️","KALO NË KOSH TË ZGJEDHURAT","Me konfirmim nga Android"){confirmDelete()}
+  render()
+  candidatesList.post{val scroll=container.parent as? ScrollView;scroll?.smoothScrollTo(0,candidatesList.top)}
  }
  private fun showCandidates(){showSelection(mediaCandidates,"Duplikatet e medias",true)}
  private fun showScreenshots(){
@@ -348,23 +354,15 @@ class MainActivity : Activity() {
     val idCol=cursor.getColumnIndexOrThrow(android.provider.MediaStore.MediaColumns._ID)
     val nameCol=cursor.getColumnIndexOrThrow(android.provider.MediaStore.MediaColumns.DISPLAY_NAME)
     val pathCol=cursor.getColumnIndexOrThrow(android.provider.MediaStore.Images.Media.RELATIVE_PATH)
-    while(cursor.moveToNext()&&screenshots.size<300){
+    while(cursor.moveToNext()){
      val name=cursor.getString(nameCol)?:""
      val path=cursor.getString(pathCol)?:""
-     if(name.contains("screenshot",true)||name.contains("screen_shot",true)||path.contains("screenshot",true))
+     if(name.contains("screenshot",true)||name.contains("screen_shot",true)||path.contains("screenshot",true)||path.contains("bildschirmfoto",true)||name.contains("bildschirmfoto",true))
       screenshots.add(android.content.ContentUris.withAppendedId(base,cursor.getLong(idCol)) to name)
     }
    }
   }catch(e:Exception){result.text="Screenshot-et nuk u lexuan: ${e.message}"}
-  showSelection(screenshots,"Screenshot-et • ${screenshots.size} për kontroll")
-  if(screenshots.isNotEmpty()){
-   val candidates=screenshots.count{verifiedDuplicates.contains(it.first)}
-   candidatesList.addView(label("Kopje identike të verifikuara: $candidates. Fotot e tjera nuk përzgjidhen automatikisht pa miratimin tënd.",12f,Color.rgb(166,193,219)))
-   action(candidatesList,"🧠","ZGJIDH VETËM DUPLIKATET","Përzgjedh vetëm kopjet e verifikuara nga skanimi"){
-    val duplicates=screenshots.filter{verifiedDuplicates.contains(it.first)}
-    showSelection(duplicates,"Screenshot-e identike • ${duplicates.size} kopje",true)
-   }
-  }
+  showSelection(screenshots,"Screenshot-et • ${screenshots.size}",autoAll=true)
  }
  private fun showMediaReview(video:Boolean){
   val base=if(video)android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI else android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
@@ -430,7 +428,7 @@ class MainActivity : Activity() {
      putInt(android.provider.MediaStore.QUERY_ARG_MATCH_TRASHED,android.provider.MediaStore.MATCH_ONLY)
     }
     contentResolver.query(base,projection,args,null)?.use{cursor->
-     while(cursor.moveToNext()&&found.size<200){
+     while(cursor.moveToNext()){
       val name=cursor.getString(1)?:"media"
       val bytes=if(cursor.isNull(2))0L else cursor.getLong(2)
       found.add(android.content.ContentUris.withAppendedId(base,cursor.getLong(0)) to "$name • ${bytes/1048576} MB")
@@ -438,29 +436,8 @@ class MainActivity : Activity() {
     }
    }catch(_:Exception){}
   }
-  candidatesList.addView(label("U gjetën ${found.size} skedarë në koshin e medias që Android lejon të shihen. Koshat privatë të Samsung Gallery/My Files mund të jenë të veçantë.",13f))
-  if(found.isNotEmpty()){
-   val chosen=linkedSetOf<Uri>()
-   for((uri,name) in found){
-    val check=CheckBox(this).apply{
-     text=name;textSize=13f;setTextColor(Color.WHITE)
-     setOnCheckedChangeListener{_,checked->if(checked)chosen.add(uri) else chosen.remove(uri)}
-    }
-    candidatesList.addView(check)
-   }
-   action(candidatesList,"⚠️","FSHI PËRFUNDIMISHT TË ZGJEDHURAT","Pa rikthim; Android kërkon miratim"){
-    if(chosen.isEmpty())Toast.makeText(this,"Zgjidh skedarët",Toast.LENGTH_SHORT).show()
-    else android.app.AlertDialog.Builder(this).setTitle("Fshirje përfundimtare?")
-     .setMessage("Këta ${chosen.size} skedarë nuk mund të rikthehen nga koshi. Android do të kërkojë miratim.")
-     .setNegativeButton("Anulo",null).setPositiveButton("Vazhdo"){_,_->
-      try{
-       val request=android.provider.MediaStore.createDeleteRequest(contentResolver,chosen.take(100))
-       startIntentSenderForResult(request.intentSender,permanentDeleteCode,null,0,0,0)
-      }catch(e:Exception){result.text="Fshirja nuk u nis: ${e.message}"}
-     }.show()
-   }
-  }
-  action(candidatesList,"🗂️","HAP KOSHIN SAMSUNG","Për koshat e Galerisë dhe My Files"){showTrashGuide()}
+  showSelection(found.distinctBy{it.first},"KOSHI I MEDIAS • ${found.size}",autoAll=true,permanent=true)
+  action(candidatesList,"🗂️","HAP KOSHIN SAMSUNG","Koshat privatë të Galerisë/My Files"){showTrashGuide()}
  }
  private fun showEmailCleanup(){
   candidatesList.removeAllViews()
@@ -517,34 +494,37 @@ class MainActivity : Activity() {
    },pickerCode)
   }
  }
- private fun confirmDelete(){
+ private fun confirmDelete(permanent:Boolean=false){
+  if(removalTotal>0)return
   val uris=selectedMedia.toList().distinct()
-  if(uris.isEmpty()){
-   Toast.makeText(this,"Zgjidh të paktën një skedar të lejuar",Toast.LENGTH_LONG).show()
-   return
-  }
-  android.app.AlertDialog.Builder(this)
-   .setTitle("Zhvendos në kosh?")
-   .setMessage("Do të kërkohet miratimi i Android-it për ${uris.size} skedarë. Fillimisht zhvendosen në kosh, jo fshirje e pakthyeshme.")
-   .setNegativeButton("Anulo",null)
-   .setPositiveButton("Vazhdo"){_,_->
-    try{
-     if(android.os.Build.VERSION.SDK_INT>=30){
-      val batch=uris.take(100)
-      pendingTrash.clear();pendingTrash.addAll(batch)
-      pendingTrashBytes=0L
-      for(item in batch){try{contentResolver.query(item,arrayOf(android.provider.MediaStore.MediaColumns.SIZE),null,null,null)?.use{if(it.moveToFirst()&&!it.isNull(0))pendingTrashBytes+=it.getLong(0)}}catch(_:Exception){}}
-      val pending=android.provider.MediaStore.createTrashRequest(contentResolver,batch,true)
-      startIntentSenderForResult(pending.intentSender,deleteRequestCode,null,0,0,0)
-      if(uris.size>batch.size) Toast.makeText(this,"Po trajtohen 100 të parat. Përsërite për të tjerat.",Toast.LENGTH_LONG).show()
-     }else result.text="Ky version Android kërkon mënyrë tjetër fshirjeje."
-    }catch(e:Exception){
-     val detail="${e.javaClass.simpleName}: ${e.message ?: "pa hollësi"}"
-     result.text="Kërkesa për koshin dështoi: $detail"
-     android.app.AlertDialog.Builder(this).setTitle("Gabim gjatë pastrimit")
-      .setMessage(detail+"\nNuk është fshirë asgjë.").setPositiveButton("OK",null).show()
-    }
+  if(uris.isEmpty()){Toast.makeText(this,"Zgjidh të paktën një skedar",Toast.LENGTH_SHORT).show();return}
+  if(android.os.Build.VERSION.SDK_INT<30){result.text="Pastrimi në grup kërkon Android 11 ose më të ri.";return}
+  android.app.AlertDialog.Builder(this).setTitle(if(permanent)"Fshirje përfundimtare?" else "Zhvendos në kosh?")
+   .setMessage(if(permanent)"${uris.size} skedarë do të fshihen pa mundësi rikthimi. Android kërkon miratim." else "${uris.size} skedarë do të kalojnë në kosh. Android kërkon miratim.")
+   .setNegativeButton("Anulo",null).setPositiveButton("Vazhdo"){_,_->
+    removalQueue.clear();removalQueue.addAll(uris);removalTotal=uris.size;removedCount=0;removalPermanent=permanent;nextRemoval()
    }.show()
+ }
+ private fun nextRemoval(){
+  if(android.os.Build.VERSION.SDK_INT<30){finishRemoval("Android nuk e mbështet.");return}
+  if(removalQueue.isEmpty()){finishRemoval("");return}
+  pendingTrash.clear()
+  repeat(minOf(500,removalQueue.size)){pendingTrash.add(removalQueue.removeFirst())}
+  try{
+   val request=if(removalPermanent)android.provider.MediaStore.createDeleteRequest(contentResolver,pendingTrash.toList())
+    else android.provider.MediaStore.createTrashRequest(contentResolver,pendingTrash.toList(),true)
+   startIntentSenderForResult(request.intentSender,if(removalPermanent)permanentDeleteCode else deleteRequestCode,null,0,0,0)
+  }catch(e:Exception){finishRemoval("Gabim: ${e.message}")}
+ }
+ private fun finishRemoval(note:String){
+  val wasPermanent=removalPermanent
+  val done=removedCount;val total=removalTotal
+  removalQueue.clear();pendingTrash.clear();removalTotal=0
+  if(wasPermanent)showMediaTrash() else {
+   candidatesList.removeAllViews()
+   action(candidatesList,"🧺","HAP KOSHIN","Kontrollo dhe zbraz me miratim"){withMediaPermissions{showMediaTrash()}}
+  }
+  result.text="Android miratoi $done / $total skedarë. "+(if(wasPermanent)"Fshirje përfundimtare." else "Kalimi në kosh nuk liron ende hapësirë.")+" "+note
  }
  private fun pickPhotosForCompression(){
   android.app.AlertDialog.Builder(this).setTitle("Kompresim fotografish")
@@ -693,19 +673,24 @@ class MainActivity : Activity() {
    uninstallQueue.clear();pendingUninstall=null
   }
  }
- private fun startPhoneScan(){
-  val permissions=if(android.os.Build.VERSION.SDK_INT>=33)
-   arrayOf(android.Manifest.permission.READ_MEDIA_IMAGES,android.Manifest.permission.READ_MEDIA_VIDEO,android.Manifest.permission.READ_MEDIA_AUDIO)
-  else arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
-  val missing=permissions.filter { checkSelfPermission(it)!=android.content.pm.PackageManager.PERMISSION_GRANTED }
-  if(missing.isNotEmpty()) requestPermissions(missing.toTypedArray(),mediaPermissionCode)
-  else scanPhoneMedia()
+ private fun withMediaPermissions(imagesOnly:Boolean=false,action:()->Unit){
+  val permissions=if(android.os.Build.VERSION.SDK_INT>=33){
+   if(imagesOnly)arrayOf(android.Manifest.permission.READ_MEDIA_IMAGES)
+   else arrayOf(android.Manifest.permission.READ_MEDIA_IMAGES,android.Manifest.permission.READ_MEDIA_VIDEO,android.Manifest.permission.READ_MEDIA_AUDIO)
+  }else arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+  val missing=permissions.filter{checkSelfPermission(it)!=android.content.pm.PackageManager.PERMISSION_GRANTED}
+  if(missing.isNotEmpty()){pendingMediaAction=action;requestPermissions(missing.toTypedArray(),mediaPermissionCode)}
+  else action()
  }
+ private fun startPhoneScan(){withMediaPermissions{scanPhoneMedia()}}
  override fun onRequestPermissionsResult(requestCode:Int,permissions:Array<out String>,grantResults:IntArray){
   super.onRequestPermissionsResult(requestCode,permissions,grantResults)
   if(requestCode==mediaPermissionCode){
-   if(grantResults.any { it==android.content.pm.PackageManager.PERMISSION_GRANTED }) scanPhoneMedia()
-   else result.text="Qasja nuk u lejua. Lejo fotografitë, videot ose audion te Settings → Apps → LazyCleaner PRO → Permissions."
+   val action=pendingMediaAction;pendingMediaAction=null
+   if(grantResults.any{it==android.content.pm.PackageManager.PERMISSION_GRANTED}){
+    if(grantResults.any{it!=android.content.pm.PackageManager.PERMISSION_GRANTED})Toast.makeText(this,"Qasje e pjesshme: jo të gjithë skedarët mund të shfaqen.",Toast.LENGTH_LONG).show()
+    action?.invoke()
+   }else result.text="Qasja nuk u lejua. Lejo median në cilësimet e Android."
   }
  }
  private fun scanPhoneMedia(){
@@ -734,7 +719,7 @@ class MainActivity : Activity() {
       val nameColumn=cursor.getColumnIndexOrThrow(android.provider.MediaStore.MediaColumns.DISPLAY_NAME)
       val sizeColumn=cursor.getColumnIndexOrThrow(android.provider.MediaStore.MediaColumns.SIZE)
       val dateColumn=cursor.getColumnIndexOrThrow(android.provider.MediaStore.MediaColumns.DATE_MODIFIED)
-      while(cursor.moveToNext() && total<20000){
+      while(cursor.moveToNext()){
        val id=cursor.getLong(idColumn)
        val name=cursor.getString(nameColumn)?:"media"
        val size=if(cursor.isNull(sizeColumn))0L else cursor.getLong(sizeColumn)
@@ -808,26 +793,16 @@ class MainActivity : Activity() {
    uninstallNext()
    return
   }
-  if(requestCode==permanentDeleteCode){
-   result.text=if(resultCode==RESULT_OK)
-    "Android miratoi kërkesën e fshirjes përfundimtare. Rifresko koshin dhe kontrollo hapësirën e lirë për verifikim."
-   else "Fshirja përfundimtare u anulua."
-   return
-  }
-  if(requestCode==deleteRequestCode){
+  if(requestCode==permanentDeleteCode||requestCode==deleteRequestCode){
+   if(removalTotal==0)return
    if(resultCode==RESULT_OK){
-    val count=pendingTrash.size
-    val estimated=pendingTrashBytes/1048576.0
-    result.text="Android miratoi kalimin në kosh për $count skedarë (rreth %.1f MB). Kjo NUK është hapësirë e liruar ende; zbraz koshin për të liruar hapësirën.".format(java.util.Locale.getDefault(),estimated)
-    selectedMedia.clear()
-    candidatesList.removeAllViews()
-    val prefs=getSharedPreferences("scan_history",MODE_PRIVATE)
-    val now=java.text.SimpleDateFormat("yyyy-MM-dd HH:mm",java.util.Locale.getDefault()).format(java.util.Date())
-    val prev=prefs.getString("recent","")?:""
-    prefs.edit().putString("recent",("$now — Në kosh: $count skedarë, rreth %.1f MB (jo hapësirë e liruar)\\n".format(java.util.Locale.getDefault(),estimated)+prev).lines().take(20).joinToString("\\n")).apply()
-   }else result.text="Pastrimi u anulua. Nuk u ndryshua asgjë."
-   pendingTrash.clear()
-   pendingTrashBytes=0L
+    removedCount+=pendingTrash.size
+    mediaCandidates.removeAll{pendingTrash.contains(it.first)}
+    cleanupCandidates.removeAll{pendingTrash.contains(it.first)}
+    verifiedDuplicates.removeAll(pendingTrash.toSet())
+    selectedMedia.removeAll(pendingTrash.toSet())
+    pendingTrash.clear();nextRemoval()
+   }else finishRemoval("Pjesa e mbetur u anulua.")
    return
   }
   super.onActivityResult(requestCode,resultCode,data)
